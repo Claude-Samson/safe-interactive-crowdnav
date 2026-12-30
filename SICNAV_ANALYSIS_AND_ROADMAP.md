@@ -1,9 +1,9 @@
 # SICNav / SICNav-Diffusion 技术分析与后续优化路线
 
-> 目标仓库：\`Claude-Samson/safe-interactive-crowdnav\`  
-> 上游仓库：\`sepsamavi/safe-interactive-crowdnav\`  
-> 审查分支：\`master\`  
-> 审查锚点：\`c702fb8ac9ba6439ca61da7dde68b8524bbc6a1f\`  
+> 目标仓库：`Claude-Samson/safe-interactive-crowdnav`  
+> 上游仓库：`sepsamavi/safe-interactive-crowdnav`  
+> 审查分支：`master`  
+> 审查锚点：`c702fb8ac9ba6439ca61da7dde68b8524bbc6a1f`  
 > 审查日期：2026-12-30  
 > 审查方式：基于仓库源码、配置和入口脚本的静态技术审查；本轮未运行仿真或性能测试。
 
@@ -19,7 +19,7 @@
 2. **SICNav-Diffusion（RA-L 2025）**：在 SICNav 框架中加入 MID/JMID 多模态行人轨迹预测，并使用轨迹样本权重和预测一致性约束融合预测与 ORCA 响应。
 3. **CrowdSimPlus**：提供 ORCA、Social Force Model（SFM）、静态障碍物和强化学习策略等仿真能力。
 
-本轮核验发现：fork 的 \`master\` 与上游 \`master\` 的递归 Git Tree SHA 完全相同（均为 \`c702fb8...\`），即当前 fork 尚无相对于上游的代码差异。本文件是计划在 fork 中新增的第一份技术分析与路线文档。
+本轮核验发现：fork 的 `master` 与上游 `master` 的递归 Git Tree SHA 完全相同（均为 `c702fb8...`），即当前 fork 尚无相对于上游的代码差异。本文件是计划在 fork 中新增的第一份技术分析与路线文档。
 
 ### 总体判断
 
@@ -220,9 +220,9 @@ SICNav-Diffusion 并不等于“扩散模型直接输出 Ego 的交互规划轨�
 
 核心实现位于：
 
-- \`sicnav/policy/campc.py\`
-- \`sicnav/utils/mpc_utils/mpc_env.py\`
-- \`sicnav/utils/mpc_utils/orca_casadi.py\`
+- `sicnav/policy/campc.py`
+- `sicnav/utils/mpc_utils/mpc_env.py`
+- `sicnav/utils/mpc_utils/orca_casadi.py`
 
 主要特点：
 
@@ -246,8 +246,8 @@ SICNav-Diffusion 并不等于“扩散模型直接输出 Ego 的交互规划轨�
 
 Acados 实现位于：
 
-- \`sicnav/utils/mpc_utils/sicnav_acados/campc_acados_opt.py\`
-- \`sicnav_diffusion/policy/sicnav_acados.py\`
+- `sicnav/utils/mpc_utils/sicnav_acados/campc_acados_opt.py`
+- `sicnav_diffusion/policy/sicnav_acados.py`
 
 代码采用：
 
@@ -261,11 +261,11 @@ Acados 实现位于：
 | QP warm start | 开启 |
 | Acados 版本 | README 指定 v0.2.6 |
 
-需要特别指出：虽然仓库强调实时求解，但当前配置选择的是 \`SQP\`，不是 \`SQP_RTI\`。因此不能把它直接描述成已经采用实时迭代（RTI）的 MPC 求解架构。
+需要特别指出：虽然仓库强调实时求解，但当前配置选择的是 `SQP`，不是 `SQP_RTI`。因此不能把它直接描述成已经采用实时迭代（RTI）的 MPC 求解架构。
 
 在非仿真配置下，代码根据行人数硬编码不同的 NLP/QP 最大迭代次数。例如使用 MID 时，1、2、3、4 个行人的 NLP 最大迭代次数分别约为 10、8、4、3 次。这反映出问题规模增长带来的求解压力，但有限迭代次数本身并不能证明求解结果满足全部最优性条件。
 
-当前成功判据还需要进一步审计：代码主要检查 \`residuals[1:3]\` 是否小于 \(5\times10^{-2}\)。如果使用的 Acados 版本按标准顺序返回 stationarity、equality、inequality、complementarity residual，那么当前切片没有显式检查 stationarity 和 complementarity 两项。后续必须针对实际 Acados 版本核对 residual 顺序，并对四项残差分别设置验收阈值。
+当前成功判据还需要进一步审计：代码主要检查 `residuals[1:3]` 是否小于 \(5\times10^{-2}\)。如果使用的 Acados 版本按标准顺序返回 stationarity、equality、inequality、complementarity residual，那么当前切片没有显式检查 stationarity 和 complementarity 两项。后续必须针对实际 Acados 版本核对 residual 顺序，并对四项残差分别设置验收阈值。
 
 ### 4.3 最核心的数值问题：把互补约束直接交给通用 NLP/SQP
 
@@ -292,7 +292,7 @@ Acados 实现位于：
 - MID 样本一致性约束也设置为 slacked；
 - Ego 输入边界以及 KKT 相关约束则按当前代码配置为硬约束。
 
-原始 CasADi Opti 实现中，默认 \`soft_constraints=true\`，也会对状态、输入状态和 KKT 约束引入惩罚型松弛变量。
+原始 CasADi Opti 实现中，默认 `soft_constraints=true`，也会对状态、输入状态和 KKT 约束引入惩罚型松弛变量。
 
 因此，**优化器返回成功，不代表机器人-行人碰撞约束或静态障碍物约束一定严格满足。** 必须区分“优化问题求解成功”和“最终动作通过独立安全验证”。
 
@@ -305,7 +305,7 @@ Acados 实现位于：
 - 失败后使用已有初值或上一周期解；
 - 最终 emergency brake 分支。
 
-但当前模型设置为 kinematic/unicycle。fallback 分支对 \`dyn_type == 'dynamic'\` 明确抛出 \`NotImplementedError\`。这说明现有 fallback 还不能直接支持动态车辆模型。
+但当前模型设置为 kinematic/unicycle。fallback 分支对 `dyn_type == 'dynamic'` 明确抛出 `NotImplementedError`。这说明现有 fallback 还不能直接支持动态车辆模型。
 
 对于真实 L4 车辆，fallback 必须基于真实动力学、制动能力和整车包络重新设计，而不是沿用当前行人导航机器人的减速逻辑。
 
@@ -329,7 +329,7 @@ Acados 实现位于：
 
 ### 5.2 当前 Ego 动力学不足以支持重型卡车迁移
 
-当前 \`MPCEnv.gen_kin_model\` 使用的是 unicycle/kinematic 运动模型，状态包含位置、航向的 sin/cos 表示、速度和角速度等变量，控制量为线速度和角速度。
+当前 `MPCEnv.gen_kin_model` 使用的是 unicycle/kinematic 运动模型，状态包含位置、航向的 sin/cos 表示、速度和角速度等变量，控制量为线速度和角速度。
 
 它没有显式建模：
 
@@ -391,14 +391,14 @@ Acados 实现位于：
 
 建议抽象出以下接口：
 
-- \`AgentState\`：统一交通参与者状态；
-- \`PredictionProvider\`：提供多模态轨迹样本、权重和不确定性；
-- \`BehaviorResponseModel\`：给定 Agent 状态和 Ego 候选轨迹，返回响应轨迹；
-- \`ResponseSolver\`：求解下层凸优化并返回 primal/dual/residual；
-- \`InteractiveMPC\`：求解 Ego 的上层规划；
-- \`SafetyFilter\`：对最终控制动作进行独立安全检查。
+- `AgentState`：统一交通参与者状态；
+- `PredictionProvider`：提供多模态轨迹样本、权重和不确定性；
+- `BehaviorResponseModel`：给定 Agent 状态和 Ego 候选轨迹，返回响应轨迹；
+- `ResponseSolver`：求解下层凸优化并返回 primal/dual/residual；
+- `InteractiveMPC`：求解 Ego 的上层规划；
+- `SafetyFilter`：对最终控制动作进行独立安全检查。
 
-ORCA 应作为第一个 \`BehaviorResponseModel\`，不再把 ORCA 的具体变量结构写死在整个 MPC 状态和控制向量中。
+ORCA 应作为第一个 `BehaviorResponseModel`，不再把 ORCA 的具体变量结构写死在整个 MPC 状态和控制向量中。
 
 **阶段门禁：** 保留原始 SICNav 的数值结果作为 reference；新增接口能够独立运行 ORCA 响应问题，并输出可审计的原始变量、对偶变量和残差。
 
@@ -532,17 +532,17 @@ ORCA 应作为第一个 \`BehaviorResponseModel\`，不再把 ORCA 的具体变�
 
 在保留原始代码作为 reference baseline 的前提下，建议逐步演化为：
 
-- \`sicnav_core/agents/\`：行人、车辆、非机动车等 Agent 状态与类型；
-- \`sicnav_core/prediction/\`：MID/JMID、外部预测器和样本管理；
-- \`sicnav_core/behavior/\`：ORCA、SFM、IDM、MOBIL、让行/抢行响应；
-- \`sicnav_core/bilevel/\`：下层响应问题、KKT 条件和灵敏度；
-- \`sicnav_core/solvers/\`：QP/SOCP、SQP、SQP-RTI 和 warm-start；
-- \`sicnav_core/vehicle_models/\`：unicycle、bicycle、tractor-trailer；
-- \`sicnav_core/safety/\`：硬约束、安全过滤、reachable set 和 fallback；
-- \`benchmarks/\`：场景、指标、对照组和回归结果；
-- \`tests/\`：几何、动力学、KKT、求解器和闭环测试。
+- `sicnav_core/agents/`：行人、车辆、非机动车等 Agent 状态与类型；
+- `sicnav_core/prediction/`：MID/JMID、外部预测器和样本管理；
+- `sicnav_core/behavior/`：ORCA、SFM、IDM、MOBIL、让行/抢行响应；
+- `sicnav_core/bilevel/`：下层响应问题、KKT 条件和灵敏度；
+- `sicnav_core/solvers/`：QP/SOCP、SQP、SQP-RTI 和 warm-start；
+- `sicnav_core/vehicle_models/`：unicycle、bicycle、tractor-trailer；
+- `sicnav_core/safety/`：硬约束、安全过滤、reachable set 和 fallback；
+- `benchmarks/`：场景、指标、对照组和回归结果；
+- `tests/`：几何、动力学、KKT、求解器和闭环测试。
 
-原有 \`sicnav/\`、\`sicnav_diffusion/\` 和 \`crowd_sim_plus/\` 暂时不做大规模重构，先通过适配器接入新接口，确保可以持续对比原始实现。
+原有 `sicnav/`、`sicnav_diffusion/` 和 `crowd_sim_plus/` 暂时不做大规模重构，先通过适配器接入新接口，确保可以持续对比原始实现。
 
 ---
 
@@ -563,7 +563,7 @@ ORCA 应作为第一个 \`BehaviorResponseModel\`，不再把 ORCA 的具体变�
 
 ### 近期不建议做的事情
 
-- 不建议直接把当前 \`sicnav_acados.py\` 移植进车端作为最终规划器；
+- 不建议直接把当前 `sicnav_acados.py` 移植进车端作为最终规划器；
 - 不建议继续堆叠更多 KKT 变量和惩罚系数来解决数值问题；
 - 不建议把 ORCA 当成所有车辆和行人的统一行为模型；
 - 不建议把 MID 的加权平均轨迹当成完整的多模态风险表示；
@@ -576,18 +576,18 @@ ORCA 应作为第一个 \`BehaviorResponseModel\`，不再把 ORCA 的具体变�
 
 | 文件 | 作用 |
 |---|---|
-| \`sicnav/policy/campc.py\` | 原始 SICNav 上层 MPC、KKT 约束嵌入、IPOPT 求解和 fallback |
-| \`sicnav/utils/mpc_utils/mpc_env.py\` | 原始 MPC 状态、行人动力学、ORCA 约束和 KKT 条件 |
-| \`sicnav/utils/mpc_utils/orca_casadi.py\` | ORCA 几何、行人下层优化和 warm-start |
-| \`sicnav/utils/mpc_utils/constraints.py\` | 约束抽象 |
-| \`sicnav_diffusion/policy/sicnav_acados.py\` | SICNav-Diffusion 的 Acados MPC 调用、warm-start 和求解状态处理 |
-| \`sicnav/utils/mpc_utils/sicnav_acados/campc_acados_opt.py\` | Acados OCP、约束松弛和 SQP/HPIPM 配置 |
-| \`sicnav_diffusion/utils/mpc_utils/mpc_env_new.py\` | Diffusion 版本动力学、ORCA-KKT、MID 权重和预测一致性约束 |
-| \`sicnav_diffusion/utils/mpc_utils/orca_casadi_new.py\` | Diffusion 版本 ORCA 响应和下层优化 |
-| \`sicnav_diffusion/JMID/mid_sim_wrapper.py\` | MID/JMID 轨迹预测接入和样本处理 |
-| \`sicnav_diffusion/configs/policy.config\` | Diffusion MPC 默认配置 |
-| \`sicnav_diffusion/configs/env.config\` | 仿真步长、行人数和预测配置 |
-| \`simple_test.py\` | 仿真入口 |
+| `sicnav/policy/campc.py` | 原始 SICNav 上层 MPC、KKT 约束嵌入、IPOPT 求解和 fallback |
+| `sicnav/utils/mpc_utils/mpc_env.py` | 原始 MPC 状态、行人动力学、ORCA 约束和 KKT 条件 |
+| `sicnav/utils/mpc_utils/orca_casadi.py` | ORCA 几何、行人下层优化和 warm-start |
+| `sicnav/utils/mpc_utils/constraints.py` | 约束抽象 |
+| `sicnav_diffusion/policy/sicnav_acados.py` | SICNav-Diffusion 的 Acados MPC 调用、warm-start 和求解状态处理 |
+| `sicnav/utils/mpc_utils/sicnav_acados/campc_acados_opt.py` | Acados OCP、约束松弛和 SQP/HPIPM 配置 |
+| `sicnav_diffusion/utils/mpc_utils/mpc_env_new.py` | Diffusion 版本动力学、ORCA-KKT、MID 权重和预测一致性约束 |
+| `sicnav_diffusion/utils/mpc_utils/orca_casadi_new.py` | Diffusion 版本 ORCA 响应和下层优化 |
+| `sicnav_diffusion/JMID/mid_sim_wrapper.py` | MID/JMID 轨迹预测接入和样本处理 |
+| `sicnav_diffusion/configs/policy.config` | Diffusion MPC 默认配置 |
+| `sicnav_diffusion/configs/env.config` | 仿真步长、行人数和预测配置 |
+| `simple_test.py` | 仿真入口 |
 
 ### 论文与上游资料
 
