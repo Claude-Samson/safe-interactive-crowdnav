@@ -1,4 +1,43 @@
-# SICNav and SICNav-Diffusion
+# Safe Interactive Bilevel MPC (`safe-interactive-crowdnav` Fork)
+
+> **长期技术路线文档**：[SICNAV_ANALYSIS_AND_ROADMAP.md](./SICNAV_ANALYSIS_AND_ROADMAP.md)  
+> 本 fork 保留上游 SICNav（T-RO 2024）、SICNav-Diffusion（RA-L 2025）与 CrowdSimPlus（`sicnav/`、`sicnav_diffusion/`、`crowd_sim_plus/` 零改动作为参考基线），在其上构建面向 **L4 自动驾驶与 49t 重型牵引半挂卡车** 的新一代模块化双层交互式规划框架 `sicnav_core/`。
+
+## `sicnav_core/` 架构与 Phase 0–7 落地索引
+
+| 阶段 | 核心能力 | 模块落点 | 关键验证结果 |
+|---|---|---|---|
+| **Phase 0–1** | 接口解耦、独立四类 KKT 残差与硬安全审计器 | `sicnav_core/{types,interfaces,audit,adapters}/` | 补齐 Acados 四残差检查，解耦优化状态与硬安全门禁 |
+| **Phase 2** | 凸 ORCA 下层 QP/SOCP + KKT 隐式微分 + 结构化 SQP/RTI | `sicnav_core/{behavior,bilevel,solvers}/` | Python Clarabel 比单体 IPOPT 快 15–37×，KKT 残差 `6.3e-11` |
+| **Wave 3.5** | C++17 零依赖 Goldfarb-Idnani QP + Full-Condensing SQP/RTI | `sicnav_core/cpp/`、`cpp_bilevel_mpc.py` | **Mean P50 = `0.07 ms`**（$N=3$ 比 IPOPT 快 **8,088×**，$N=6$ 仅 `0.13 ms`），KKT **`1e-15`** |
+| **Phase 3** | 多模态互斥意图保留、温度校准、在线贝叶斯信念与 Scenario/CVaR | `sicnav_core/prediction/` | 累计概率分支保留 + C++ 分支加速（`1.3–5.9 ms`），避免互斥模式均值化 |
+| **Phase 4** | 连续时间 swept-volume、TTC、DCBF-QP 与双车型制动 fallback | `sicnav_core/safety/` | 15/15 全成功 0 碰撞 0 fallback，支持 `kinematic` / `dynamic` 车型 |
+| **Phase 5** | 道路车辆可微响应（IDM + MOBIL/Gap Acceptance + 路口 TTA 博弈） | `sicnav_core/behavior/road_agent_response.py` | 反事实并线交互响应增量 **`4.733 m/s²`**，支持驾驶风格贝叶斯推断 |
+| **Phase 6–7** | 49t 牵引半挂（20.5 m）8 维动态单轨铰接模型、8 圆扫掠包络与 L4 基准 | `sicnav_core/vehicle_models/`、`truck_interactive_mpc.py` | 6 类 L4 重卡场景 18/18 全成功、0 碰撞、0 路沿越界（含 4.62 m 内轮差右转） |
+
+### 快速验证与基准复现（Python 3.10+）
+
+```bash
+# 1. 编译 C++17 亚毫秒双层求解内核（自动生成 sicnav_core/cpp/lib_sicnav_bilevel.so）
+python sicnav_core/cpp/build.py --force
+
+# 2. 运行全部 32 项单元测试（涵盖解析雅可比、KKT 隐式微分、C++ 对拍、多模态、硬安全层与 49t 重卡）
+PYTHONPATH=. pytest -v tests/
+
+# 3. 运行各阶段统一 Benchmark
+PYTHONPATH=. python benchmarks/phase0_2_benchmark.py --no-ipopt
+PYTHONPATH=. python benchmarks/wave4_multimodal_safety_benchmark.py
+PYTHONPATH=. python benchmarks/phase5_7_l4_benchmark.py
+```
+
+### 已验证基准报告
+- **Phase 0–2 + C++17 求解器对比**：[benchmarks/results/phase0_2_report.md](./benchmarks/results/phase0_2_report.md)
+- **Wave 4 多模态保留 + 独立硬安全滤波对比**：[benchmarks/results/wave4_report.md](./benchmarks/results/wave4_report.md)
+- **Phase 5–7 L4 道路交通与 49t 重卡交互基准**：[benchmarks/results/phase5_7_l4_report.md](./benchmarks/results/phase5_7_l4_report.md)
+
+---
+
+# Upstream: SICNav and SICNav-Diffusion
 This repository contains the code base for our 2024 IEEE Transactions on Robotics (T-RO) paper introducing *SICNav: Safe and Interactive Crowd Navigation using Model Predictive Control and Bilevel Optimization* and our 🆕 followup 2025 IEEE Robotics and Automation Letters (RA-L) paper *SICNav-Diffusion: Safe and Interactive Crowd Navigation with Diffusion Trajectory Predictions*. ⚡️The new code uses the Acados solver to allow using SICNav in real-time⚡️.
 
 ### Simulator
