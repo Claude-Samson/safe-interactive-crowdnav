@@ -13,15 +13,15 @@
 | **Phase 3** | 多模态互斥意图保留、温度校准、在线贝叶斯信念与 Scenario/CVaR | `sicnav_core/prediction/` | 累计概率分支保留 + C++ 分支加速（`1.3–5.9 ms`），避免互斥模式均值化 |
 | **Phase 4** | 连续时间 swept-volume、TTC、DCBF-QP 与双车型制动 fallback | `sicnav_core/safety/` | 15/15 全成功 0 碰撞 0 fallback，支持 `kinematic` / `dynamic` 车型 |
 | **Phase 5** | 道路车辆可微响应（IDM + MOBIL/Gap Acceptance + 路口 TTA 博弈） | `sicnav_core/behavior/road_agent_response.py` | 反事实并线交互响应增量 **`4.733 m/s²`**，支持驾驶风格贝叶斯推断 |
-| **Phase 6–7** | 49t 牵引半挂（20.5 m）8 维动态单轨铰接模型、8 圆扫掠包络与 L4 基准 | `sicnav_core/vehicle_models/`、`truck_interactive_mpc.py` | 6 类 L4 重卡场景 18/18 全成功、0 碰撞、0 路沿越界（含 4.62 m 内轮差右转） |
+| **Phase 6–7** | 49t 牵引半挂（20.5 m）8 维动态单轨铰接模型、8 圆扫掠包络与 C++17 连续 SQP-RTI + RSS 制动可达性 | `sicnav_core/vehicle_models/`、`truck_bilevel_sqp.hpp`、`cpp_truck_mpc.py` | 6 类 L4 场景 30/30 全成功 0 碰撞 0 越界；C++17 重卡 RTI **`0.08–0.15 ms`**（P95 ≤ `0.18 ms`，提速 310×–1,011×），通过前车 `-5 m/s²` 急刹对抗测试 |
 
 ### 快速验证与基准复现（Python 3.10+）
 
 ```bash
-# 1. 编译 C++17 亚毫秒双层求解内核（自动生成 sicnav_core/cpp/lib_sicnav_bilevel.so）
+# 1. 编译 C++17 亚毫秒双层求解内核（含行人 ORCA-RTI 与 49t 重卡 SQP-RTI，生成 sicnav_core/cpp/lib_sicnav_bilevel.so）
 python sicnav_core/cpp/build.py --force
 
-# 2. 运行全部 32 项单元测试（涵盖解析雅可比、KKT 隐式微分、C++ 对拍、多模态、硬安全层与 49t 重卡）
+# 2. 运行全部 36 项单元测试（涵盖解析雅可比、KKT 隐式微分、C++ 对拍、多模态、硬安全层、49t 重卡与急刹对抗）
 PYTHONPATH=. pytest -v tests/
 
 # 3. 运行各阶段统一 Benchmark
