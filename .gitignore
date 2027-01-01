@@ -30,6 +30,7 @@ slurm_files/
 *tmp*.o
 *tmp*.so
 *.dylib
+sicnav_core/cpp/*.so
 
 # acados cache
 acados_cache/
