@@ -15,6 +15,7 @@
 | **Phase 5** | 道路车辆可微响应（IDM + MOBIL/Gap Acceptance + 路口 TTA 博弈） | `sicnav_core/behavior/road_agent_response.py` | 反事实并线交互响应增量 **`4.733 m/s²`**，支持驾驶风格贝叶斯推断 |
 | **Phase 6–7** | 49t 牵引半挂（20.5 m）8 维动态单轨铰接模型、8 圆扫掠包络与 C++17 连续 SQP-RTI + RSS 制动可达性 | `sicnav_core/vehicle_models/`、`truck_bilevel_sqp.hpp`、`cpp_truck_mpc.py` | 6 类 L4 场景 30/30 全成功 0 碰撞 0 越界；C++17 重卡 RTI **`0.08–0.15 ms`**（P95 ≤ `0.18 ms`，提速 310×–1,011×），通过前车 `-5 m/s²` 急刹对抗测试 |
 | **Wave 6 (C+D)** | 16 场景对抗长尾回归门禁（VRU 非合作 CV 惯性管 + 重卡斑马线 RSS）与原生 C++17 $O(N)$ Riccati Mehrotra-IPM 稀疏 OCP | `sparse_riccati_ocp.hpp`、`sparse_ocp.py`、`adversarial_regression_suite.py`、`long_horizon_scaling_benchmark.py` | **16/16 PASS**（0 碰撞、连续扫掠间隙严格 $\ge +0.01\text{ m}$、P95 ≤ `0.27 ms`）；$N=4\dots 40$ 实测 $\beta = \mathbf{1.01}$，在 $N=40$ 仅 **`0.766 ms`**（快于全凝聚 GI `1.68×`、Clarabel `3.68×`、OSQP `63.2×`） |
+| **Wave 7** | 49t 重卡长时域 SQP-RTI 直接集成 $O(N)$ Sparse Riccati-IPM（10D/11D 弹性恢复 + 数据标定 `auto` 路由 $N\ge 45$） | `truck_bilevel_sqp.hpp`、`cpp_truck_mpc.py`、`truck_long_horizon_rti_benchmark.py` | $N=8\dots 56$（2 s–14 s）21/21 闭环全成功 0 碰撞；端到端 $\beta=\mathbf{0.91}$，在 $N=48\text{–}56$ 反超稠密凝聚（`2.03 ms` vs `2.44 ms`），`auto` 全时域下包络最优 |
 
 ### 快速验证与基准复现（Python 3.10+）
 
@@ -22,7 +23,7 @@
 # 1. 编译 C++17 亚毫秒双层与 O(N) Riccati-IPM 内核（生成 sicnav_core/cpp/lib_sicnav_bilevel.so）
 python sicnav_core/cpp/build.py --force
 
-# 2. 运行全部 39 项单元测试（涵盖解析雅可比、KKT 隐式微分、C++ 对拍、多模态、硬安全层、49t 重卡、16 场景对抗门禁与长时域 O(N) OCP）
+# 2. 运行全部 43 项单元测试（涵盖解析雅可比、KKT 隐式微分、C++ 对拍、多模态、硬安全层、49t 重卡、16 场景对抗门禁与长时域 O(N) 重卡 SQP-RTI）
 PYTHONPATH=. pytest -v tests/
 
 # 3. 运行各阶段统一 Benchmark
@@ -31,6 +32,7 @@ PYTHONPATH=. python benchmarks/wave4_multimodal_safety_benchmark.py
 PYTHONPATH=. python benchmarks/phase5_7_l4_benchmark.py
 PYTHONPATH=. python benchmarks/adversarial_regression_suite.py
 PYTHONPATH=. python benchmarks/long_horizon_scaling_benchmark.py
+PYTHONPATH=. python benchmarks/truck_long_horizon_rti_benchmark.py
 ```
 
 ### 已验证基准报告
@@ -39,6 +41,7 @@ PYTHONPATH=. python benchmarks/long_horizon_scaling_benchmark.py
 - **Phase 5–7 L4 道路交通与 49t 重卡交互基准**：[benchmarks/results/phase5_7_l4_report.md](./benchmarks/results/phase5_7_l4_report.md)
 - **Wave 6 (C) 16 场景对抗长尾回归报告**：[benchmarks/results/adversarial_regression_report.md](./benchmarks/results/adversarial_regression_report.md)
 - **Wave 6 (D) 长时域 $N=4\dots 40$ 稀疏 vs 稠密凝聚缩放报告**：[benchmarks/results/long_horizon_scaling_report.md](./benchmarks/results/long_horizon_scaling_report.md)
+- **Wave 7 49t 重卡长时域 SQP-RTI 混合后端集成报告（$N=8\dots 56$）**：[benchmarks/results/truck_long_horizon_rti_report.md](./benchmarks/results/truck_long_horizon_rti_report.md)
 
 ---
 
