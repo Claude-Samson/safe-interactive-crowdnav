@@ -31,6 +31,7 @@ from sicnav_core.bilevel.orca_response_solver import (
     ConvexORCAResponseConfig,
     ConvexORCAResponseSolver,
 )
+from sicnav_core.solvers.cpp_bilevel_mpc import CppBilevelInteractiveMPC
 from sicnav_core.solvers.monolithic_kkt_ipopt import (
     MonolithicKKTIPOPTBaseline,
     MonolithicKKTIPOPTConfig,
@@ -118,6 +119,24 @@ def build_planners(dt: float, include_ipopt: bool = True, ipopt_max_iter: int = 
                 upper_mode=UpperSolverMode.SQP,
                 interaction_mode="bilevel_orca",
                 lower_config=ConvexORCAResponseConfig(mode=LowerLevelMode.SOCP_EXACT, qp_backend="clarabel"),
+            )
+        ),
+        "Cpp-Bilevel-QP-SQP": CppBilevelInteractiveMPC(
+            StructuredSQPConfig(
+                horizon=4,
+                dt=dt,
+                upper_mode=UpperSolverMode.SQP,
+                interaction_mode="bilevel_orca",
+                lower_config=ConvexORCAResponseConfig(mode=LowerLevelMode.QP_POLYGON, polygon_sides=16),
+            )
+        ),
+        "Cpp-Bilevel-QP-RTI": CppBilevelInteractiveMPC(
+            StructuredSQPConfig(
+                horizon=4,
+                dt=dt,
+                upper_mode=UpperSolverMode.SQP_RTI,
+                interaction_mode="bilevel_orca",
+                lower_config=ConvexORCAResponseConfig(mode=LowerLevelMode.QP_POLYGON, polygon_sides=16),
             )
         ),
     }
