@@ -133,6 +133,7 @@ class CppTruckSQPConfig:
     dt: float = 0.25
     upper_mode: UpperSolverMode = UpperSolverMode.SQP_RTI
     interaction_mode: str = "interactive"   # 'interactive' | 'cvmm'
+    qp_backend: str = "auto"                # 'auto' | 'full_condensing' | 'sparse_riccati'
     max_sqp_iters: int = 6
     enable_safety_filter: bool = True
     truck_params: TractorTrailerParams = TractorTrailerParams()
@@ -157,6 +158,11 @@ class CppTractorTrailerBilevelMPC:
         self._prev_controls: Optional[np.ndarray] = None
 
         c = self.config
+        backend_map = {"auto": 0, "full_condensing": 1, "sparse_riccati": 2}
+        if c.qp_backend not in backend_map:
+            raise ValueError(f"Unknown qp_backend: {c.qp_backend!r}. Expected one of {tuple(backend_map)}.")
+        self.last_used_sparse_backend: bool = False
+        self.last_qp_solve_time_ms: float = 0.0
         self._cfg_ints = np.ascontiguousarray(
             [
                 c.horizon,
@@ -164,6 +170,7 @@ class CppTractorTrailerBilevelMPC:
                 1 if c.interaction_mode == "interactive" else 0,
                 c.max_sqp_iters,
                 1 if c.enable_safety_filter else 0,
+                backend_map[c.qp_backend],
             ],
             dtype=np.int32,
         )
@@ -232,6 +239,8 @@ class CppTractorTrailerBilevelMPC:
         )
 
         self._prev_controls = np.ascontiguousarray(out_u.copy(), dtype=np.float64)
+        self.last_used_sparse_backend = bool(int(round(out_stats[13])) != 0)
+        self.last_qp_solve_time_ms = float(out_stats[14])
         ctrls = tuple(TractorTrailerControl(ax=float(out_u[k, 0]), d_delta=float(out_u[k, 1])) for k in range(N))
         ego_traj = tuple(TractorTrailerState.from_array(out_x[k]) for k in range(N + 1))
 

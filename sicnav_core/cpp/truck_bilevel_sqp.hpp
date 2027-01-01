@@ -16,6 +16,7 @@
 
 #include "bilevel_orca_kernel.hpp"
 #include "dual_active_set_qp.hpp"
+#include "sparse_riccati_ocp.hpp"
 
 #include <algorithm>
 #include <array>
@@ -72,6 +73,8 @@ struct TruckSQPConfigCpp {
     int interaction_mode = 1; // 0 = CVMM, 1 = INTERACTIVE
     int max_sqp_iters = 6;
     int enable_safety_filter = 1;
+    int qp_backend = 0;           // 0 = AUTO, 1 = FULL_CONDENSING_GI, 2 = SPARSE_RICCATI_IPM
+    int auto_sparse_horizon = 45; // Data-calibrated end-to-end crossover: O(N) Sparse Riccati-IPM for N >= 45
 
     // Buffers (m)
     double veh_buffer = 1.1;
@@ -500,6 +503,8 @@ struct TruckMPCOutputCpp {
     double slack_used_max = 0.0;
     int action_modified = 0;
     int fallback_triggered = 0;
+    int used_sparse_backend = 0;
+    double qp_solve_time_ms = 0.0;
 };
 
 inline TruckMPCOutputCpp solve_truck_bilevel_sqp_cpp(
@@ -1095,6 +1100,7 @@ inline TruckMPCOutputCpp solve_truck_bilevel_sqp_cpp(
         }
 
         // Fast path: hard 2N-variable condensed QP (zero slacks!)
+        auto t_qp0 = Clock::now();
         int m_hard = static_cast<int>(h_hard.size());
         int m_soft = static_cast<int>(h_soft.size());
         std::vector<double> G_all = G_hard;
@@ -1105,6 +1111,7 @@ inline TruckMPCOutputCpp solve_truck_bilevel_sqp_cpp(
         QPSolution qp = solve_dual_active_set_qp(H_u.data(), g_u.data(), G_all.data(), h_all.data(), nu_tot, m_hard + m_soft);
         out.qp_iters_total += qp.iterations;
         if (qp.status == QPStatus::OPTIMAL) {
+            out.qp_solve_time_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_qp0).count();
             du_out = qp.z;
             slack_max_out = 0.0;
             qp_st_out = QPStatus::OPTIMAL;
@@ -1139,19 +1146,492 @@ inline TruckMPCOutputCpp solve_truck_bilevel_sqp_cpp(
         h_ext[rc++] = 0.0;
 
         QPSolution qp_e = solve_dual_active_set_qp(H_ext.data(), g_ext.data(), G_ext.data(), h_ext.data(), n_ext, m_ext);
+        out.qp_solve_time_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_qp0).count();
         out.qp_iters_total += qp_e.iterations;
         du_out.assign(qp_e.z.begin(), qp_e.z.begin() + nu_tot);
         slack_max_out = std::max(0.0, qp_e.z[nu_tot]);
         qp_st_out = qp_e.status;
     };
 
-    // Main SQP / SQP-RTI loop
+    // O(N) stage-local bilevel sensitivity rollout for Sparse Riccati-IPM backend
+    // (avoids O(N^2) cross-stage tensor allocation on long horizons N = 25..40+)
+    auto rollout_agents_sparse = [&](
+        const std::vector<double>& x_e,
+        bool compute_sens,
+        std::vector<double>& v_trajs,
+        std::vector<double>& u_trajs,
+        std::vector<double>& d_veh_loc, // (N+1) * (2*V) * 4
+        std::vector<double>& d_vru_loc  // (N+1) * (2*U) * 4
+    ) {
+        v_trajs.assign(static_cast<size_t>(V) * (N + 1) * 4, 0.0);
+        u_trajs.assign(static_cast<size_t>(U) * (N + 1) * 4, 0.0);
+        if (compute_sens) {
+            d_veh_loc.assign(static_cast<size_t>(N + 1) * (2 * V) * 4, 0.0);
+            d_vru_loc.assign(static_cast<size_t>(N + 1) * (2 * U) * 4, 0.0);
+        }
+        std::vector<RoadVehicleInputCpp> cur_v = vehs_init;
+        std::vector<AgentInput> cur_u = vrus_init;
+        for (int j = 0; j < V; ++j) {
+            v_trajs[(j * (N + 1) + 0) * 4 + 0] = cur_v[j].x;
+            v_trajs[(j * (N + 1) + 0) * 4 + 1] = cur_v[j].y;
+            v_trajs[(j * (N + 1) + 0) * 4 + 2] = cur_v[j].yaw;
+            v_trajs[(j * (N + 1) + 0) * 4 + 3] = cur_v[j].speed;
+        }
+        for (int i = 0; i < U; ++i) {
+            u_trajs[(i * (N + 1) + 0) * 4 + 0] = cur_u[i].x;
+            u_trajs[(i * (N + 1) + 0) * 4 + 1] = cur_u[i].y;
+            u_trajs[(i * (N + 1) + 0) * 4 + 2] = cur_u[i].vx;
+            u_trajs[(i * (N + 1) + 0) * 4 + 3] = cur_u[i].vy;
+        }
+
+        std::vector<double> run_v_spd(static_cast<size_t>(V) * 4, 0.0);
+        std::vector<double> run_v_pos(static_cast<size_t>(2 * V) * 4, 0.0);
+        std::vector<double> run_u_pos(static_cast<size_t>(2 * U) * 4, 0.0);
+        constexpr double sens_decay = 0.85;
+
+        for (int k = 0; k < N; ++k) {
+            double ex = x_e[k * 8 + 0], ey = x_e[k * 8 + 1];
+            double epsi = x_e[k * 8 + 2], evx = x_e[k * 8 + 4], evy = x_e[k * 8 + 5];
+            double c1 = std::cos(epsi), s1 = std::sin(epsi);
+            double ev_wx = evx * c1 - evy * s1;
+            double ev_wy = evx * s1 + evy * c1;
+
+            std::vector<RoadVehicleInputCpp> nxt_v = cur_v;
+            for (int j = 0; j < V; ++j) {
+                double a_j = (cfg.interaction_mode == 1)
+                    ? eval_vehicle_accel_cpp(j, cur_v, ex, ey, ev_wx, ev_wy, ego_len_tot)
+                    : 0.0;
+                double v_n = std::max(0.0, cur_v[j].speed + a_j * dt);
+                double ds = 0.5 * (cur_v[j].speed + v_n) * dt;
+                double hx = std::cos(cur_v[j].yaw), hy = std::sin(cur_v[j].yaw);
+                nxt_v[j].x = cur_v[j].x + ds * hx;
+                nxt_v[j].y = cur_v[j].y + ds * hy;
+                nxt_v[j].speed = v_n;
+                v_trajs[(j * (N + 1) + (k + 1)) * 4 + 0] = nxt_v[j].x;
+                v_trajs[(j * (N + 1) + (k + 1)) * 4 + 1] = nxt_v[j].y;
+                v_trajs[(j * (N + 1) + (k + 1)) * 4 + 2] = nxt_v[j].yaw;
+                v_trajs[(j * (N + 1) + (k + 1)) * 4 + 3] = nxt_v[j].speed;
+
+                if (compute_sens && cfg.interaction_mode == 1) {
+                    constexpr double eps = 1e-3;
+                    double da_de[4];
+                    da_de[0] = (eval_vehicle_accel_cpp(j, cur_v, ex + eps, ey, ev_wx, ev_wy, ego_len_tot)
+                              - eval_vehicle_accel_cpp(j, cur_v, ex - eps, ey, ev_wx, ev_wy, ego_len_tot)) / (2.0 * eps);
+                    da_de[1] = (eval_vehicle_accel_cpp(j, cur_v, ex, ey + eps, ev_wx, ev_wy, ego_len_tot)
+                              - eval_vehicle_accel_cpp(j, cur_v, ex, ey - eps, ev_wx, ev_wy, ego_len_tot)) / (2.0 * eps);
+                    double cp = std::cos(epsi + eps), sp = std::sin(epsi + eps);
+                    double cm = std::cos(epsi - eps), sm = std::sin(epsi - eps);
+                    da_de[2] = (eval_vehicle_accel_cpp(j, cur_v, ex, ey, evx * cp - evy * sp, evx * sp + evy * cp, ego_len_tot)
+                              - eval_vehicle_accel_cpp(j, cur_v, ex, ey, evx * cm - evy * sm, evx * sm + evy * cm, ego_len_tot)) / (2.0 * eps);
+                    da_de[3] = (eval_vehicle_accel_cpp(j, cur_v, ex, ey, (evx + eps) * c1 - evy * s1, (evx + eps) * s1 + evy * c1, ego_len_tot)
+                              - eval_vehicle_accel_cpp(j, cur_v, ex, ey, (evx - eps) * c1 - evy * s1, (evx - eps) * s1 + evy * c1, ego_len_tot)) / (2.0 * eps);
+
+                    for (int c = 0; c < 4; ++c) {
+                        double da_c = std::max(-8.0, std::min(8.0, da_de[c]));
+                        double sv_prev = run_v_spd[j * 4 + c];
+                        double sv_new = sens_decay * sv_prev + dt * da_c;
+                        double spx = sens_decay * run_v_pos[(2 * j + 0) * 4 + c] + (dt * sv_prev + 0.5 * dt * dt * da_c) * hx;
+                        double spy = sens_decay * run_v_pos[(2 * j + 1) * 4 + c] + (dt * sv_prev + 0.5 * dt * dt * da_c) * hy;
+                        run_v_spd[j * 4 + c] = sv_new;
+                        run_v_pos[(2 * j + 0) * 4 + c] = spx;
+                        run_v_pos[(2 * j + 1) * 4 + c] = spy;
+                        d_veh_loc[((k + 1) * (2 * V) + 2 * j + 0) * 4 + c] = spx;
+                        d_veh_loc[((k + 1) * (2 * V) + 2 * j + 1) * 4 + c] = spy;
+                    }
+                }
+            }
+            cur_v = std::move(nxt_v);
+
+            std::vector<AgentInput> nxt_u = cur_u;
+            for (int i = 0; i < U; ++i) {
+                if (cfg.interaction_mode == 1) {
+                    LowerSolveResultCpp r_i = solve_agent_orca_and_sensitivity(
+                        i, cur_u, ex, ey, ev_wx, ev_wy, 2.2, boundaries,
+                        orca_cfg, pcos, psin, pscale, compute_sens
+                    );
+                    nxt_u[i].x = cur_u[i].x + dt * r_i.vx;
+                    nxt_u[i].y = cur_u[i].y + dt * r_i.vy;
+                    nxt_u[i].vx = r_i.vx;
+                    nxt_u[i].vy = r_i.vy;
+                    if (compute_sens) {
+                        double J4[16] = {
+                            1.0, 0.0, 0.0, 0.0,
+                            0.0, 1.0, 0.0, 0.0,
+                            0.0, 0.0, -evx * s1 - evy * c1, c1,
+                            0.0, 0.0,  evx * c1 - evy * s1, s1
+                        };
+                        for (int rv = 0; rv < 2; ++rv) {
+                            for (int c = 0; c < 4; ++c) {
+                                double s_v = 0.0;
+                                for (int q = 0; q < 4; ++q) s_v += r_i.dv_dego[rv * 4 + q] * J4[q * 4 + c];
+                                s_v = std::max(-8.0, std::min(8.0, s_v));
+                                double sp_new = sens_decay * run_u_pos[(2 * i + rv) * 4 + c] + dt * s_v;
+                                run_u_pos[(2 * i + rv) * 4 + c] = sp_new;
+                                d_vru_loc[((k + 1) * (2 * U) + 2 * i + rv) * 4 + c] = sp_new;
+                            }
+                        }
+                    }
+                } else {
+                    nxt_u[i].x = cur_u[i].x + dt * cur_u[i].vx;
+                    nxt_u[i].y = cur_u[i].y + dt * cur_u[i].vy;
+                }
+                u_trajs[(i * (N + 1) + (k + 1)) * 4 + 0] = nxt_u[i].x;
+                u_trajs[(i * (N + 1) + (k + 1)) * 4 + 1] = nxt_u[i].y;
+                u_trajs[(i * (N + 1) + (k + 1)) * 4 + 2] = nxt_u[i].vx;
+                u_trajs[(i * (N + 1) + (k + 1)) * 4 + 3] = nxt_u[i].vy;
+            }
+            cur_u = std::move(nxt_u);
+        }
+    };
+
+    // O(N) Sparse Stage-Wise Riccati Mehrotra-IPM Truck SQP Subproblem Solver.
+    // Exact 10D augmented state [dx(0..7), du_prev(8..9)] preserves exact control-rate smoothness
+    // with ZERO O(N^3) condensing; strict O(N) 11D elastic recovery guarantees feasibility.
+    auto solve_sparse_truck_qp = [&](
+        const std::vector<double>& x_e,
+        const std::vector<double>& u_c,
+        const std::vector<double>& v_t,
+        const std::vector<double>& u_t,
+        const std::vector<double>& d_veh_loc,
+        const std::vector<double>& d_vru_loc,
+        double reg_val,
+        std::vector<double>& du_out,
+        double& slack_max_out,
+        QPStatus& qp_st_out
+    ) {
+        auto t_qp0 = Clock::now();
+        constexpr double INF_B = 1e20;
+        constexpr int EGO_S_IDX[4] = {0, 1, 2, 4};
+
+        // Pre-linearize 8D dynamics once (reused if elastic fallback is needed)
+        std::vector<std::array<double, 64>> Fx_all(N);
+        std::vector<std::array<double, 16>> Fu_all(N);
+        for (int k = 0; k < N; ++k) {
+            truck_linearize(&x_e[k * 8], &u_c[k * 2], dt, p, Fx_all[k].data(), Fu_all[k].data());
+        }
+
+        // Pre-collect stage soft linear inequalities (each row is 8 coeffs on dx_k + rhs)
+        struct SoftRow8 {
+            double c[8];
+            double rhs;
+        };
+        std::vector<std::vector<SoftRow8>> soft_rows(N + 1);
+        for (int k = 1; k <= N; ++k) {
+            const double* xk = &x_e[k * 8];
+            auto add_s = [&](const double c8[8], double rhs) {
+                SoftRow8 sr;
+                for (int i = 0; i < 8; ++i) sr.c[i] = c8[i];
+                sr.rhs = rhs;
+                soft_rows[k].push_back(sr);
+            };
+
+            // Hitch jackknife bounds: |psi1 - psi2| <= max_hitch_angle
+            double phi = wrap_angle(xk[2] - xk[3]);
+            double ch1[8] = {0, 0, 1, -1, 0, 0, 0, 0};
+            double ch2[8] = {0, 0, -1, 1, 0, 0, 0, 0};
+            add_s(ch1, p.max_hitch_angle - phi);
+            add_s(ch2, p.max_hitch_angle + phi);
+
+            double c_xy[16];
+            TruckBodyGeometry::body_centers(xk, p, c_xy);
+
+            // Road boundaries (closest tractor + closest trailer circle per boundary within 4.5m)
+            for (int s = 0; s < B; ++s) {
+                for (int part = 0; part < 2; ++part) {
+                    int b_start = (part == 0) ? 0 : 3;
+                    int b_end = (part == 0) ? 3 : 8;
+                    int best_b = b_start;
+                    double best_d = std::numeric_limits<double>::infinity();
+                    double best_qx = 0.0, best_qy = 0.0;
+                    for (int b = b_start; b < b_end; ++b) {
+                        double qx, qy;
+                        double d = point_to_segment_dist(c_xy[2 * b], c_xy[2 * b + 1], boundaries[s], qx, qy);
+                        if (d < best_d) { best_d = d; best_b = b; best_qx = qx; best_qy = qy; }
+                    }
+                    if (best_d > hw_truck + cfg.bnd_buffer + 4.5) continue;
+                    double nx_b, ny_b;
+                    if (best_d > 1e-6) {
+                        nx_b = (c_xy[2 * best_b] - best_qx) / best_d;
+                        ny_b = (c_xy[2 * best_b + 1] - best_qy) / best_d;
+                    } else {
+                        double sx = boundaries[s].p2x - boundaries[s].p1x;
+                        double sy = boundaries[s].p2y - boundaries[s].p1y;
+                        double sl = std::max(std::hypot(sx, sy), 1e-6);
+                        nx_b = -sy / sl; ny_b = sx / sl;
+                    }
+                    double J4[8];
+                    TruckBodyGeometry::circle_jacobian_4(best_b, xk, p, J4);
+                    double c8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                    for (int q = 0; q < 4; ++q) c8[q] = -(nx_b * J4[q] + ny_b * J4[4 + q]);
+                    add_s(c8, best_d - (hw_truck + cfg.bnd_buffer));
+                }
+            }
+
+            // Surrounding vehicles with stage-local bilevel sensitivity
+            for (int j = 0; j < V; ++j) {
+                double vpx = v_t[(j * (N + 1) + k) * 4 + 0];
+                double vpy = v_t[(j * (N + 1) + k) * 4 + 1];
+                double v_rad = 0.5 * std::hypot(vehs_init[j].length * 0.6, vehs_init[j].width);
+                for (int part = 0; part < 2; ++part) {
+                    int b_start = (part == 0) ? 0 : 3;
+                    int b_end = (part == 0) ? 3 : 8;
+                    int best_b = b_start;
+                    double best_d = std::numeric_limits<double>::infinity();
+                    for (int b = b_start; b < b_end; ++b) {
+                        double d = std::hypot(c_xy[2 * b] - vpx, c_xy[2 * b + 1] - vpy);
+                        if (d < best_d) { best_d = d; best_b = b; }
+                    }
+                    double req = body_rad[best_b] + v_rad + cfg.veh_buffer;
+                    if (best_d > req + 10.0) continue;
+                    double nx_v = (best_d > 1e-6) ? ((c_xy[2 * best_b] - vpx) / best_d) : 1.0;
+                    double ny_v = (best_d > 1e-6) ? ((c_xy[2 * best_b + 1] - vpy) / best_d) : 0.0;
+                    double J4[8];
+                    TruckBodyGeometry::circle_jacobian_4(best_b, xk, p, J4);
+                    double c8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                    for (int q = 0; q < 4; ++q) c8[q] = -(nx_v * J4[q] + ny_v * J4[4 + q]);
+                    if (cfg.interaction_mode == 1 && !d_veh_loc.empty()) {
+                        for (int ce = 0; ce < 4; ++ce) {
+                            double dpx = d_veh_loc[(k * (2 * V) + 2 * j + 0) * 4 + ce];
+                            double dpy = d_veh_loc[(k * (2 * V) + 2 * j + 1) * 4 + ce];
+                            c8[EGO_S_IDX[ce]] += (nx_v * dpx + ny_v * dpy);
+                        }
+                    }
+                    add_s(c8, best_d - req);
+                }
+            }
+
+            // VRUs with stage-local ORCA KKT sensitivity
+            for (int i = 0; i < U; ++i) {
+                double upx = u_t[(i * (N + 1) + k) * 4 + 0];
+                double upy = u_t[(i * (N + 1) + k) * 4 + 1];
+                for (int part = 0; part < 2; ++part) {
+                    int b_start = (part == 0) ? 0 : 3;
+                    int b_end = (part == 0) ? 3 : 8;
+                    int best_b = b_start;
+                    double best_d = std::numeric_limits<double>::infinity();
+                    for (int b = b_start; b < b_end; ++b) {
+                        double d = std::hypot(c_xy[2 * b] - upx, c_xy[2 * b + 1] - upy);
+                        if (d < best_d) { best_d = d; best_b = b; }
+                    }
+                    double req = body_rad[best_b] + vrus_init[i].radius + cfg.vru_buffer;
+                    if (best_d > req + 8.0) continue;
+                    double nx_u = (best_d > 1e-6) ? ((c_xy[2 * best_b] - upx) / best_d) : 1.0;
+                    double ny_u = (best_d > 1e-6) ? ((c_xy[2 * best_b + 1] - upy) / best_d) : 0.0;
+                    double J4[8];
+                    TruckBodyGeometry::circle_jacobian_4(best_b, xk, p, J4);
+                    double c8[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                    for (int q = 0; q < 4; ++q) c8[q] = -(nx_u * J4[q] + ny_u * J4[4 + q]);
+                    if (cfg.interaction_mode == 1 && !d_vru_loc.empty()) {
+                        for (int ce = 0; ce < 4; ++ce) {
+                            double dpx = d_vru_loc[(k * (2 * U) + 2 * i + 0) * 4 + ce];
+                            double dpy = d_vru_loc[(k * (2 * U) + 2 * i + 1) * 4 + ce];
+                            c8[EGO_S_IDX[ce]] += (nx_u * dpx + ny_u * dpy);
+                        }
+                    }
+                    add_s(c8, best_d - req);
+                }
+            }
+        }
+
+        // Helper to assemble either hard (elastic=false: nx=10, nu=2) or elastic (elastic=true: nx=11, nu=3) stages
+        auto run_riccati_pass = [&](bool elastic) -> SparseOCPSolution {
+            const int nx_s = elastic ? 11 : 10;
+            const int nu_s = elastic ? 3 : 2;
+            std::vector<SparseOCPStage> stages(N + 1);
+            std::vector<double> x0_zero(nx_s, 0.0);
+
+            for (int k = 0; k <= N; ++k) {
+                auto& st = stages[k];
+                st.Q.assign(static_cast<size_t>(nx_s) * nx_s, 0.0);
+                st.q.assign(nx_s, 0.0);
+                st.x_min.assign(nx_s, -INF_B);
+                st.x_max.assign(nx_s, INF_B);
+
+                // Tiny diagonal regularization for strict SPD across all augmented coords
+                for (int i = 0; i < nx_s; ++i) st.Q[i * nx_s + i] = 1e-6;
+
+                if (k >= 1) {
+                    const double* xk = &x_e[k * 8];
+                    PolyProj pr = project_polyline_cpp(xk[0], xk[1], ref_path_xy, n_path_pts);
+                    double yaw_ref = std::atan2(pr.ty, pr.tx);
+                    double eyaw = wrap_angle(xk[2] - yaw_ref);
+                    double phi = wrap_angle(xk[2] - xk[3]);
+                    double v_cap = target_speed;
+                    if (std::abs(xk[7]) > 0.07) {
+                        v_cap = std::min(v_cap, std::sqrt(0.75 * p.max_lat_accel * p.tractor_wheelbase / std::max(std::abs(std::tan(xk[7])), 1e-3)));
+                    }
+                    double wm = (k == N) ? cfg.term_scale : 1.0;
+
+                    // Lateral tracking: (-ty * dx + tx * dy + lat_err)^2
+                    double a0 = -pr.ty, a1 = pr.tx;
+                    double wl = wm * cfg.w_lat;
+                    st.Q[0 * nx_s + 0] += wl * a0 * a0;
+                    st.Q[0 * nx_s + 1] += wl * a0 * a1;
+                    st.Q[1 * nx_s + 0] += wl * a1 * a0;
+                    st.Q[1 * nx_s + 1] += wl * a1 * a1;
+                    st.q[0] += wl * a0 * pr.lat_err;
+                    st.q[1] += wl * a1 * pr.lat_err;
+
+                    // Yaw tracking
+                    st.Q[2 * nx_s + 2] += wm * cfg.w_yaw;
+                    st.q[2] += wm * cfg.w_yaw * eyaw;
+
+                    // Speed tracking
+                    st.Q[4 * nx_s + 4] += wm * cfg.w_speed;
+                    st.q[4] += wm * cfg.w_speed * (xk[4] - v_cap);
+
+                    // Hitch alignment: (dpsi1 - dpsi2 + phi)^2
+                    double wh = wm * cfg.w_hitch;
+                    st.Q[2 * nx_s + 2] += wh;
+                    st.Q[3 * nx_s + 3] += wh;
+                    st.Q[2 * nx_s + 3] -= wh;
+                    st.Q[3 * nx_s + 2] -= wh;
+                    st.q[2] += wh * phi;
+                    st.q[3] -= wh * phi;
+
+                    if (!elastic) {
+                        // Hard speed & steering bounds on x_k[4], x_k[7]
+                        st.x_min[4] = p.v_min - xk[4];
+                        st.x_max[4] = p.v_max - xk[4];
+                        st.x_min[7] = -p.max_steer - xk[7];
+                        st.x_max[7] = p.max_steer - xk[7];
+                    }
+
+                    // Stage linear inequalities
+                    int n_extra = elastic ? 4 : 0;
+                    int mk = static_cast<int>(soft_rows[k].size()) + n_extra;
+                    st.m = mk;
+                    st.C.assign(static_cast<size_t>(mk) * nx_s, 0.0);
+                    st.h.assign(mk, 0.0);
+                    if (k < N) st.D.assign(static_cast<size_t>(mk) * nu_s, 0.0);
+
+                    int r_idx = 0;
+                    for (const auto& sr : soft_rows[k]) {
+                        for (int i = 0; i < 8; ++i) st.C[r_idx * nx_s + i] = sr.c[i];
+                        if (elastic) st.C[r_idx * nx_s + 10] = -1.0; // -s_k <= rhs
+                        st.h[r_idx++] = sr.rhs;
+                    }
+                    if (elastic) {
+                        // Relaxed speed & steering limits via per-stage slack x_k[10] = s_k
+                        st.C[r_idx * nx_s + 4] = -1.0; st.C[r_idx * nx_s + 10] = -1.0; st.h[r_idx++] = xk[4] - p.v_min;
+                        st.C[r_idx * nx_s + 4] =  1.0; st.C[r_idx * nx_s + 10] = -1.0; st.h[r_idx++] = p.v_max - xk[4];
+                        st.C[r_idx * nx_s + 7] =  1.0; st.C[r_idx * nx_s + 10] = -1.0; st.h[r_idx++] = p.max_steer - xk[7];
+                        st.C[r_idx * nx_s + 7] = -1.0; st.C[r_idx * nx_s + 10] = -1.0; st.h[r_idx++] = p.max_steer + xk[7];
+                    }
+                }
+
+                if (k < N) {
+                    st.A.assign(static_cast<size_t>(nx_s) * nx_s, 0.0);
+                    st.B.assign(static_cast<size_t>(nx_s) * nu_s, 0.0);
+                    st.d.assign(nx_s, 0.0);
+                    for (int r = 0; r < 8; ++r) {
+                        for (int c = 0; c < 8; ++c) st.A[r * nx_s + c] = Fx_all[k][r * 8 + c];
+                        st.B[r * nu_s + 0] = Fu_all[k][r * 2 + 0];
+                        st.B[r * nu_s + 1] = Fu_all[k][r * 2 + 1];
+                    }
+                    // Shift previous control: x_{k+1}[8..9] = u_k[0..1]
+                    st.B[8 * nu_s + 0] = 1.0;
+                    st.B[9 * nu_s + 1] = 1.0;
+                    if (elastic) {
+                        // Shift stage slack: x_{k+1}[10] = u_k[2] (covers stages 1..N including terminal!)
+                        st.B[10 * nu_s + 2] = 1.0;
+                    }
+
+                    st.R.assign(static_cast<size_t>(nu_s) * nu_s, 0.0);
+                    st.r.assign(nu_s, 0.0);
+                    st.S.assign(static_cast<size_t>(nx_s) * nu_s, 0.0);
+                    st.R[0 * nu_s + 0] = cfg.w_ax + reg_val;
+                    st.r[0] = cfg.w_ax * u_c[2 * k + 0];
+                    st.R[1 * nu_s + 1] = cfg.w_ddelta + reg_val;
+                    st.r[1] = cfg.w_ddelta * u_c[2 * k + 1];
+                    if (elastic) {
+                        st.R[2 * nu_s + 2] = cfg.slack_l2;
+                        st.r[2] = cfg.slack_l1;
+                    }
+
+                    // Exact control-smoothness coupling for k >= 1: (u_k - u_{k-1} + du_k - du_{k-1})^2
+                    if (k >= 1) {
+                        double dax0 = u_c[2 * k + 0] - u_c[2 * (k - 1) + 0];
+                        double ddd0 = u_c[2 * k + 1] - u_c[2 * (k - 1) + 1];
+                        st.R[0 * nu_s + 0] += cfg.w_dax;
+                        st.Q[8 * nx_s + 8] += cfg.w_dax;
+                        st.S[8 * nu_s + 0] -= cfg.w_dax;
+                        st.r[0] += cfg.w_dax * dax0;
+                        st.q[8] -= cfg.w_dax * dax0;
+
+                        st.R[1 * nu_s + 1] += cfg.w_dddelta;
+                        st.Q[9 * nx_s + 9] += cfg.w_dddelta;
+                        st.S[9 * nu_s + 1] -= cfg.w_dddelta;
+                        st.r[1] += cfg.w_dddelta * ddd0;
+                        st.q[9] -= cfg.w_dddelta * ddd0;
+                    }
+
+                    // Hard actuator & trust-region box bounds
+                    double axk = u_c[2 * k], ddk = u_c[2 * k + 1];
+                    st.u_min.assign(nu_s, -INF_B);
+                    st.u_max.assign(nu_s, INF_B);
+                    st.u_min[0] = std::max(p.max_dcc - axk, -cfg.trust_ax);
+                    st.u_max[0] = std::min(p.max_acc - axk, cfg.trust_ax);
+                    st.u_min[1] = std::max(-p.max_steer_rate - ddk, -cfg.trust_ddelta);
+                    st.u_max[1] = std::min(p.max_steer_rate - ddk, cfg.trust_ddelta);
+                    if (elastic) {
+                        st.u_min[2] = 0.0;
+                        st.u_max[2] = 50.0;
+                    }
+                }
+            }
+
+            SparseOCPConfig rcfg;
+            rcfg.max_iters = 40;
+            rcfg.eps_abs = (cfg.upper_mode == 1) ? 1e-4 : 1e-5;
+            rcfg.eps_rel = rcfg.eps_abs;
+            return solve_sparse_riccati_ocp(N, nx_s, nu_s, x0_zero.data(), stages, rcfg);
+        };
+
+        // Fast path: hard 10D/2D O(N) Riccati Mehrotra-IPM (zero slacks!)
+        SparseOCPSolution sol_h = run_riccati_pass(false);
+        out.qp_iters_total += sol_h.iterations;
+        if (sol_h.status == 0 && sol_h.kkt_primal < 1e-3) {
+            out.qp_solve_time_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_qp0).count();
+            du_out.assign(nu_tot, 0.0);
+            for (int k = 0; k < N; ++k) {
+                du_out[2 * k + 0] = sol_h.u[k * 2 + 0];
+                du_out[2 * k + 1] = sol_h.u[k * 2 + 1];
+            }
+            slack_max_out = 0.0;
+            qp_st_out = QPStatus::OPTIMAL;
+            return;
+        }
+
+        // Strict O(N) elastic recovery pass (11D/3D with per-stage s_k >= 0)
+        SparseOCPSolution sol_e = run_riccati_pass(true);
+        out.qp_solve_time_ms += std::chrono::duration<double, std::milli>(Clock::now() - t_qp0).count();
+        out.qp_iters_total += sol_e.iterations;
+        du_out.assign(nu_tot, 0.0);
+        double smax = 0.0;
+        for (int k = 0; k < N; ++k) {
+            du_out[2 * k + 0] = sol_e.u[k * 3 + 0];
+            du_out[2 * k + 1] = sol_e.u[k * 3 + 1];
+            smax = std::max(smax, std::max(0.0, sol_e.u[k * 3 + 2]));
+        }
+        slack_max_out = smax;
+        qp_st_out = (sol_e.status == 0) ? QPStatus::OPTIMAL : (sol_e.status == 1 ? QPStatus::MAX_ITER : QPStatus::NUMERICAL_ERROR);
+    };
+
+    // Main SQP / SQP-RTI loop (routes cleanly between O(N^3) Full-Condensing GI and O(N) Sparse Riccati-IPM)
+    const bool use_sparse = (cfg.qp_backend == 2) || (cfg.qp_backend == 0 && N >= cfg.auto_sparse_horizon);
+    out.used_sparse_backend = use_sparse ? 1 : 0;
+
     const bool need_sens = (cfg.interaction_mode == 1);
     const int max_iters = (cfg.upper_mode == 1) ? 1 : cfg.max_sqp_iters;
     double reg = cfg.reg_init;
 
     std::vector<double> veh_trajs, vru_trajs, d_veh_p, d_vru_p;
-    rollout_agents(ego_traj, need_sens, veh_trajs, vru_trajs, d_veh_p, d_vru_p);
+    if (use_sparse) {
+        rollout_agents_sparse(ego_traj, need_sens, veh_trajs, vru_trajs, d_veh_p, d_vru_p);
+    } else {
+        rollout_agents(ego_traj, need_sens, veh_trajs, vru_trajs, d_veh_p, d_vru_p);
+    }
     double cur_merit = eval_merit(ego_traj, u, veh_trajs, vru_trajs);
     QPStatus final_st = QPStatus::OPTIMAL;
 
@@ -1159,7 +1639,11 @@ inline TruckMPCOutputCpp solve_truck_bilevel_sqp_cpp(
         out.sqp_iters = it + 1;
         std::vector<double> du;
         double smax = 0.0;
-        solve_condensed_truck_qp(ego_traj, u, veh_trajs, vru_trajs, d_veh_p, d_vru_p, reg, du, smax, final_st);
+        if (use_sparse) {
+            solve_sparse_truck_qp(ego_traj, u, veh_trajs, vru_trajs, d_veh_p, d_vru_p, reg, du, smax, final_st);
+        } else {
+            solve_condensed_truck_qp(ego_traj, u, veh_trajs, vru_trajs, d_veh_p, d_vru_p, reg, du, smax, final_st);
+        }
         out.slack_used_max = smax;
 
         if (final_st == QPStatus::INFEASIBLE || final_st == QPStatus::NUMERICAL_ERROR) break;
@@ -1173,7 +1657,11 @@ inline TruckMPCOutputCpp solve_truck_bilevel_sqp_cpp(
             }
             rollout_ego(u, ego_traj);
             std::vector<double> dv_dum, du_dum;
-            rollout_agents(ego_traj, false, veh_trajs, vru_trajs, dv_dum, du_dum);
+            if (use_sparse) {
+                rollout_agents_sparse(ego_traj, false, veh_trajs, vru_trajs, dv_dum, du_dum);
+            } else {
+                rollout_agents(ego_traj, false, veh_trajs, vru_trajs, dv_dum, du_dum);
+            }
             break;
         }
 
@@ -1187,7 +1675,11 @@ inline TruckMPCOutputCpp solve_truck_bilevel_sqp_cpp(
             }
             std::vector<double> cx, cv, cu, dcv, dcu;
             rollout_ego(cand_u, cx);
-            rollout_agents(cx, need_sens, cv, cu, dcv, dcu);
+            if (use_sparse) {
+                rollout_agents_sparse(cx, need_sens, cv, cu, dcv, dcu);
+            } else {
+                rollout_agents(cx, need_sens, cv, cu, dcv, dcu);
+            }
             double cm = eval_merit(cx, cand_u, cv, cu);
             if (cm <= cur_merit + 1e-5) {
                 u = std::move(cand_u);

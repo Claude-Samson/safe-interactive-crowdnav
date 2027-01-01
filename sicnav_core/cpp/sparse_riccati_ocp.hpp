@@ -343,17 +343,21 @@ inline SparseOCPSolution solve_sparse_riccati_ocp(
                 }
             }
 
-            // PA = P_{k+1} A_k, PB = P_{k+1} B_k
-            for (int i = 0; i < nx; ++i) {
+            // PA = P_{k+1} A_k, PB = P_{k+1} B_k (zero-skipping over sparse A_k, B_k blocks!)
+            std::fill(PA.begin(), PA.end(), 0.0);
+            for (int l = 0; l < nx; ++l) {
                 for (int j = 0; j < nx; ++j) {
-                    double v = 0.0;
-                    for (int l = 0; l < nx; ++l) v += Pnext[i * nx + l] * Ak[l * nx + j];
-                    PA[i * nx + j] = v;
+                    double a_lj = Ak[l * nx + j];
+                    if (a_lj == 0.0) continue;
+                    for (int i = 0; i < nx; ++i) PA[i * nx + j] += Pnext[i * nx + l] * a_lj;
                 }
+            }
+            std::fill(PB.begin(), PB.end(), 0.0);
+            for (int l = 0; l < nx; ++l) {
                 for (int j = 0; j < nu; ++j) {
-                    double v = 0.0;
-                    for (int l = 0; l < nx; ++l) v += Pnext[i * nx + l] * Bk[l * nu + j];
-                    PB[i * nu + j] = v;
+                    double b_lj = Bk[l * nu + j];
+                    if (b_lj == 0.0) continue;
+                    for (int i = 0; i < nx; ++i) PB[i * nu + j] += Pnext[i * nx + l] * b_lj;
                 }
             }
 
@@ -376,27 +380,41 @@ inline SparseOCPSolution solve_sparse_riccati_ocp(
                 return false;
             }
 
-            // H_ux = S_aug^T + B_k^T PA
+            // H_ux = S_aug^T + B_k^T PA (contiguous SIMD-friendly row update)
             double* hux = &H_ux[static_cast<size_t>(k) * nu * nx];
             for (int i = 0; i < nu; ++i) {
-                for (int j = 0; j < nx; ++j) {
-                    double v = S_aug[j * nu + i];
-                    for (int l = 0; l < nx; ++l) v += Bk[l * nu + i] * PA[l * nx + j];
-                    hux[i * nx + j] = v;
-                    neg_Hux[i * nx + j] = -v;
+                for (int j = 0; j < nx; ++j) hux[i * nx + j] = S_aug[j * nu + i];
+            }
+            for (int l = 0; l < nx; ++l) {
+                const double* pa_l = &PA[l * nx];
+                for (int i = 0; i < nu; ++i) {
+                    double b_li = Bk[l * nu + i];
+                    if (b_li == 0.0) continue;
+                    double* hux_i = hux + i * nx;
+                    for (int j = 0; j < nx; ++j) hux_i[j] += b_li * pa_l[j];
                 }
             }
+            for (int idx = 0; idx < nu * nx; ++idx) neg_Hux[idx] = -hux[idx];
 
             // K_fb_k = -Huu^{-1} H_ux
             double* Kk = &K_fb[static_cast<size_t>(k) * nu * nx];
             detail::small_chol_solve_mat(Lk, neg_Hux.data(), Kk, nu, nx);
 
-            // P_k = Q_aug + A_k^T PA + H_ux^T K_k
+            // P_k = Q_aug + A_k^T PA + H_ux^T K_k (zero-skipping & SIMD-contiguous!)
             double* Pk = &P[static_cast<size_t>(k) * nx * nx];
+            for (int i = 0; i < nx * nx; ++i) Pk[i] = Q_aug[i];
+            for (int l = 0; l < nx; ++l) {
+                const double* pa_l = &PA[l * nx];
+                for (int i = 0; i < nx; ++i) {
+                    double a_li = Ak[l * nx + i];
+                    if (a_li == 0.0) continue;
+                    double* pk_i = Pk + i * nx;
+                    for (int j = i; j < nx; ++j) pk_i[j] += a_li * pa_l[j];
+                }
+            }
             for (int i = 0; i < nx; ++i) {
                 for (int j = i; j < nx; ++j) {
-                    double v = Q_aug[i * nx + j];
-                    for (int l = 0; l < nx; ++l) v += Ak[l * nx + i] * PA[l * nx + j];
+                    double v = Pk[i * nx + j];
                     for (int l = 0; l < nu; ++l) v += hux[l * nx + i] * Kk[l * nx + j];
                     Pk[i * nx + j] = v;
                     Pk[j * nx + i] = v;

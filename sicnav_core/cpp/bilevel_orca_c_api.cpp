@@ -196,7 +196,7 @@ void sicnav_truck_step_rk4(
 // vehs_flat: V * 22 doubles per vehicle
 // vrus_flat: U * 9 doubles per VRU
 // boundaries_flat: B * 4 doubles
-// cfg_ints: [horizon, upper_mode(0=SQP,1=RTI), interaction_mode(0=CVMM,1=INTERACTIVE), max_sqp_iters, enable_safety_filter]
+// cfg_ints: [horizon, upper_mode(0=SQP,1=RTI), interaction_mode(0=CVMM,1=INTERACTIVE), max_sqp_iters, enable_safety_filter, qp_backend(0=AUTO,1=FC,2=SPARSE)]
 // cfg_doubles: [dt, veh_buffer, vru_buffer, bnd_buffer, w_lat, w_yaw, w_speed, w_hitch, w_ax, w_ddelta]
 // out_stats: 16 doubles
 int sicnav_solve_truck_bilevel_mpc(
@@ -225,6 +225,7 @@ int sicnav_solve_truck_bilevel_mpc(
     cfg.interaction_mode = cfg_ints[2];
     cfg.max_sqp_iters = cfg_ints[3];
     cfg.enable_safety_filter = cfg_ints[4];
+    cfg.qp_backend = cfg_ints[5];
 
     cfg.dt = cfg_doubles[0];
     cfg.veh_buffer = cfg_doubles[1];
@@ -283,8 +284,8 @@ int sicnav_solve_truck_bilevel_mpc(
     out_stats[10] = r.slack_used_max;
     out_stats[11] = static_cast<double>(r.action_modified);
     out_stats[12] = static_cast<double>(r.fallback_triggered);
-    out_stats[13] = 0.0;
-    out_stats[14] = 0.0;
+    out_stats[13] = static_cast<double>(r.used_sparse_backend);
+    out_stats[14] = r.qp_solve_time_ms;
     out_stats[15] = 0.0;
     return r.status;
 }
