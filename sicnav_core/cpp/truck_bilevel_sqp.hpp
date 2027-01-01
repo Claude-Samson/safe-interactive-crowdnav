@@ -1240,6 +1240,13 @@ inline TruckMPCOutputCpp solve_truck_bilevel_sqp_cpp(
                     vru_trajs[(i * (N + 1) + 1) * 4 + 0], vru_trajs[(i * (N + 1) + 1) * 4 + 1]
                 );
                 cl_u = std::min(cl_u, d - (body_rad[b] + vrus_init[i].radius));
+                // Also audit non-cooperative CV trajectory of VRU (never rely on VRU yielding to 49t truck)
+                double d_cv = swept_pair_dist_cpp(
+                    c0[2 * b], c0[2 * b + 1], c1[2 * b], c1[2 * b + 1],
+                    vrus_init[i].x, vrus_init[i].y,
+                    vrus_init[i].x + dt * vrus_init[i].vx, vrus_init[i].y + dt * vrus_init[i].vy
+                );
+                cl_u = std::min(cl_u, d_cv - (body_rad[b] + vrus_init[i].radius));
             }
         }
         bool ok = (cl_v >= 0.35) && (cl_u >= 0.35) && (cl_b >= 0.05)
@@ -1275,6 +1282,54 @@ inline TruckMPCOutputCpp solve_truck_bilevel_sqp_cpp(
                 // Blend aggressively toward max_dcc as rss_margin becomes more negative
                 if (rss_margin < -1.5) a_req = std::min(a_req, p.max_dcc);
                 rss_ax_cap = std::min(rss_ax_cap, std::max(p.max_dcc, a_req));
+            }
+        }
+        // 1b. RSS Crosswalk / Crossing-VRU Braking-Reachability Guard (SOTIF)
+        // A 49t heavy truck must NEVER rely on a crossing pedestrian/cyclist to yield.
+        for (int i = 0; i < U; ++i) {
+            double rx = vrus_init[i].x - ego_x0[0];
+            double ry = vrus_init[i].y - ego_x0[1];
+            double lon = rx * h1x + ry * h1y;
+            double lat = rx * n1x + ry * n1y;
+            double v_lat = vrus_init[i].vx * n1x + vrus_init[i].vy * n1y;
+            double net_gap = lon - ego_front_ext - vrus_init[i].radius;
+            if (net_gap < -1.5 || net_gap > 45.0) continue;
+
+            double half_corr = 0.5 * p.tractor_width + vrus_init[i].radius + 0.90;
+            double t_enter = -1.0, t_exit = -1.0;
+            if (std::abs(lat) <= half_corr) {
+                t_enter = 0.0;
+                if (std::abs(v_lat) > 0.05) {
+                    // Time until VRU exits the opposite boundary of the corridor
+                    double dist_to_exit = (v_lat > 0.0) ? (half_corr - lat) : (half_corr + lat);
+                    t_exit = std::max(0.5, dist_to_exit / std::abs(v_lat));
+                } else {
+                    t_exit = 10.0;
+                }
+            } else if (lat * v_lat < -0.05) {
+                t_enter = (std::abs(lat) - half_corr) / std::abs(v_lat);
+                t_exit = (std::abs(lat) + half_corr) / std::abs(v_lat);
+            }
+            if (t_enter < 0.0 || t_enter > 5.0) continue;
+
+            double v_ref = std::max(v_ego, 1.0);
+            double t_front = std::max(0.0, net_gap) / v_ref;
+            double t_rear = std::max(0.0, net_gap + 20.5) / v_ref;
+            bool time_overlap = (t_enter <= t_rear + 0.6) && (t_exit >= std::max(0.0, t_front - 0.8));
+            if (time_overlap) {
+                double d_stop_ego = v_ego * dt + (v_ego * v_ego) / (2.0 * std::abs(p.max_dcc));
+                double rss_margin = net_gap - d_stop_ego - 2.2;
+                if (rss_margin < 0.0) {
+                    if (v_ego <= 0.35 && net_gap < 4.5) {
+                        // Hold stop cleanly until VRU clears the crosswalk corridor
+                        rss_ax_cap = std::min(rss_ax_cap, -std::min(2.0, v_ego / std::max(dt, 1e-3)));
+                    } else if (v_ego > 0.2) {
+                        double avail_stop = std::max(0.8, net_gap - 1.6 - v_ego * dt);
+                        double a_req = -(v_ego * v_ego) / (2.0 * avail_stop);
+                        if (rss_margin < -1.0) a_req = std::min(a_req, p.max_dcc);
+                        rss_ax_cap = std::min(rss_ax_cap, std::max(p.max_dcc, a_req));
+                    }
+                }
             }
         }
         if (u[0] > rss_ax_cap + 1e-4) {

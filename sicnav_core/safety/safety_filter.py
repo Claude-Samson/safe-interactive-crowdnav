@@ -102,6 +102,10 @@ class IndependentSafetyFilter:
                 # Use exact hard clearance (strictly inside MPC's 0.08m buffer) so the 1-step
                 # myopic filter never fights a certified-safe multi-step interactive trajectory.
                 tubes.append((p0, p1_inter, vel_inter, base_r))
+                # Independent non-cooperative CV inertia guard: never blindly trust an optimistic
+                # cooperative ORCA prediction when an agent may ignore Ego and continue straight.
+                p1_cv = p0 + dt * ag.vel
+                tubes.append((p0, p1_cv, ag.vel, world.ego.radius + ag.radius + 0.02))
                 # Also guard high-probability secondary modes (>= 0.35) from multimodal_preds
                 if multimodal_preds is not None and ag.agent_id in multimodal_preds:
                     mm = multimodal_preds[ag.agent_id]
@@ -177,15 +181,18 @@ class IndependentSafetyFilter:
             ttc = compute_ttc(p_e1, v_e1, p_a1, v_a, safe_r)
             min_ttc = min(min_ttc, ttc)
 
+            rel_pos = p_a1 - p_e1
+            closing_v = float(np.dot(rel_pos, v_e1 - v_a) / max(d1, 1e-6))
+            ttc_thresh = 0.72 if closing_v > 1.1 else cfg.min_ttc_threshold_s
             if clear < 0.0:
                 reasons.append(f"swept_agent_clear(tube={j},clear={clear:.4f}m)")
             elif m_cbf < -1e-4 and d1 < d0:
                 reasons.append(f"dcbf_agent_viol(tube={j},margin={m_cbf:.4f})")
             elif (
-                ttc < cfg.min_ttc_threshold_s
+                ttc < ttc_thresh
                 and abs(control.v) > 0.20
                 and d1 < d0
-                and d1 < safe_r + compute_stopping_distance(control.v, cfg.max_dcc, reaction_dt=dt)
+                and d1 < safe_r + compute_stopping_distance(control.v, cfg.max_dcc, reaction_dt=dt) + 0.55 * float(np.linalg.norm(v_a))
             ):
                 reasons.append(f"ttc_guard(tube={j},ttc={ttc:.3f}s)")
 
@@ -364,7 +371,7 @@ class IndependentSafetyFilter:
                 qp_cand, world, dt, tubes
             )
             qp_min_clear = min(ag_q, obs_q)
-            if ok_q or (qp_min_clear >= 0.0 and qp_min_clear >= nom_min_clear - 1e-4):
+            if ok_q or (qp_min_clear >= 0.0 and qp_min_clear > nom_min_clear + 0.015):
                 norm = float(np.linalg.norm(qp_cand.as_array() - nominal_control.as_array()))
                 return SafetyFilterReport(
                     action_modified=True,
@@ -382,9 +389,13 @@ class IndependentSafetyFilter:
                     reasons=tuple(reasons),
                 )
 
-        # Step 3: Verified Evasive Braking Fallback with Safety Monotonicity Invariant
-        # Never degrade a kinodynamically valid, hard swept-safe nominal action into a worse stall.
+        # Step 3: Verified Evasive Braking & Lateral Avoidance Fallback with Safety Monotonicity Invariant.
+        # Note: For a nonholonomic unicycle facing a head-on non-cooperative agent, braking to v=0
+        # in place cannot create lateral separation. We therefore evaluate both braking AND active
+        # steering/reversing candidates using 2-step non-cooperative swept-volume lookahead.
         v_fb, om_fb0 = self.fallback.compute_kinematic_brake(world.ego.v, world.ego.omega, dt)
+        v_lo = max(self.config.v_min, world.ego.v + self.config.max_dcc * dt)
+        v_hi = min(self.config.v_max, world.ego.v + self.config.max_acc * dt)
         om_candidates = [
             om_fb0,
             0.0,
@@ -393,27 +404,68 @@ class IndependentSafetyFilter:
             self.config.omega_max,
             -self.config.omega_max,
         ]
-        v_candidates = [v_fb, max(self.config.v_min, world.ego.v + self.config.max_dcc * dt)]
+        v_candidates = sorted(
+            set([float(v_fb), float(v_lo), float(np.clip(nominal_control.v, v_lo, v_hi)), float(v_hi)])
+        )
+        x0 = world.ego.as_array()
         best_fb = EgoControl(v=v_fb, omega=om_fb0)
         best_score = -float("inf")
         best_eval = None
+        best_2step_clear = -float("inf")
+
+        def _two_step_min_clear(cand: EgoControl) -> float:
+            u_c = cand.as_array()
+            x1 = ego_unicycle_step(x0, u_c, dt)
+            # Step 2 continues turning away at safe speed
+            u_c2 = np.array([cand.v, cand.omega], dtype=np.float64)
+            x2 = ego_unicycle_step(x1, u_c2, dt)
+            c_min = float("inf")
+            for p_a0, p_a1, v_a, safe_r in tubes:
+                d1, _ = swept_circle_pair_min_distance(x0[:2], x1[:2], p_a0, p_a1)
+                p_a2 = p_a1 + dt * v_a
+                d2, _ = swept_circle_pair_min_distance(x1[:2], x2[:2], p_a1, p_a2)
+                c_min = min(c_min, d1 - safe_r, d2 - safe_r)
+            obs_r = world.ego.radius + self.config.min_hard_clearance_m
+            for obs in world.static_obstacles:
+                d1 = swept_circle_segment_min_distance(x0[:2], x1[:2], obs.p1, obs.p2)
+                d2 = swept_circle_segment_min_distance(x1[:2], x2[:2], obs.p1, obs.p2)
+                c_min = min(c_min, d1 - obs_r, d2 - obs_r)
+            return c_min
+
+        nom_2step = _two_step_min_clear(nominal_control)
         for vc in v_candidates:
             for omc in om_candidates:
                 cand = EgoControl(v=float(vc), omega=float(omc))
                 ev = self._evaluate_control(cand, world, dt, tubes)
-                min_clear = min(ev[1], ev[2])
-                score = min_clear - 0.02 * abs(omc - nominal_control.omega)
+                min_clear_1 = min(ev[1], ev[2])
+                min_clear_2 = _two_step_min_clear(cand)
+                # Prefer candidates that are strictly collision-free over 2 steps, maximize clearance,
+                # and prefer braking/decelerating over accelerating whenever equally safe.
+                score = (
+                    (5.0 if min_clear_2 >= 0.0 else 0.0)
+                    + (1.5 if ev[0] else 0.0)
+                    + min(min_clear_1, min_clear_2)
+                    + 0.25 * min_clear_1
+                    - 0.10 * max(0.0, vc - v_fb)
+                    - 0.02 * abs(omc - nominal_control.omega)
+                )
                 if score > best_score:
                     best_score = score
                     best_fb = cand
                     best_eval = ev
+                    best_2step_clear = min_clear_2
         assert best_eval is not None
         _, ag_f, obs_f, ttc_f, dcbf_f, _ = best_eval
         fb_min_clear = min(ag_f, obs_f)
 
-        # Monotonicity guard: if nominal is already hard swept-safe & kinodynamically valid
-        # and evasive braking does NOT strictly improve swept clearance, preserve nominal.
-        if nom_kino_ok and nom_min_clear >= 0.0 and fb_min_clear <= nom_min_clear + 1e-4:
+        # Monotonicity guard: if nominal is hard swept-safe over BOTH step 1 and step 2,
+        # kinodynamically valid, and evasive fallback does NOT strictly improve safety, preserve nominal.
+        if (
+            nom_kino_ok
+            and nom_min_clear >= 0.0
+            and nom_2step >= 0.0
+            and fb_min_clear <= nom_min_clear + 1e-4
+        ):
             return SafetyFilterReport(
                 action_modified=False,
                 original_control=nominal_control,
