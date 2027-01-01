@@ -18,6 +18,7 @@ def build_shared_lib(force: bool = False) -> str:
         os.path.join(CPP_DIR, "dual_active_set_qp.hpp"),
         os.path.join(CPP_DIR, "bilevel_orca_kernel.hpp"),
         os.path.join(CPP_DIR, "truck_bilevel_sqp.hpp"),
+        os.path.join(CPP_DIR, "sparse_riccati_ocp.hpp"),
         SRC_FILE,
     ]
     if not force and os.path.exists(LIB_FILE):
