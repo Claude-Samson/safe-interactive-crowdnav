@@ -33,12 +33,16 @@ from sicnav_core.behavior.road_agent_response import (
     RoadVehicleState,
     compute_mobil_merge_response,
 )
+from sicnav_core.solvers.cpp_truck_mpc import (
+    CppTractorTrailerBilevelMPC,
+    CppTruckSQPConfig,
+)
 from sicnav_core.solvers.truck_interactive_mpc import (
     TractorTrailerInteractiveMPC,
     TruckMPCConfig,
     TruckWorldState,
 )
-from sicnav_core.types import AgentState, AgentType, StaticObstacle
+from sicnav_core.types import AgentState, AgentType, StaticObstacle, UpperSolverMode
 from sicnav_core.vehicle_models.tractor_trailer import (
     TractorTrailerEnvelope,
     TractorTrailerModel,
@@ -383,6 +387,12 @@ def main() -> None:
             ),
             "SafetyFiltered-Interactive-TruckMPC": TractorTrailerInteractiveMPC(
                 TruckMPCConfig(horizon=6, dt=scen.dt, interaction_mode="interactive", enable_safety_filter=True)
+            ),
+            "Cpp-Truck-Bilevel-SQP": CppTractorTrailerBilevelMPC(
+                CppTruckSQPConfig(horizon=8, dt=scen.dt, upper_mode=UpperSolverMode.SQP, interaction_mode="interactive", enable_safety_filter=True)
+            ),
+            "Cpp-Truck-Bilevel-RTI": CppTractorTrailerBilevelMPC(
+                CppTruckSQPConfig(horizon=8, dt=scen.dt, upper_mode=UpperSolverMode.SQP_RTI, interaction_mode="interactive", enable_safety_filter=True)
             ),
         }
         for mname, planner in planners.items():
